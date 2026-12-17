@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 import os
 import base64
+import io
+import re
 import time
+import zipfile
+import xml.etree.ElementTree as ET
 import requests
 from dotenv import load_dotenv
 from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
@@ -47,6 +51,18 @@ main_keyboard = ReplyKeyboardMarkup(
 
 TG_LIMIT = 4096             # лимит длины одного сообщения Telegram
 STREAM_EDIT_INTERVAL = 1.5  # сек между правками сообщения при стриминге (лимиты Telegram на edit)
+
+TG_DOWNLOAD_LIMIT = 20 * 1024 * 1024  # Bot API не отдаёт файлы больше 20 МБ
+MAX_DOC_CHARS = 200_000               # обрезаем текст документа (~50k токенов)
+MAX_DOCX_XML = 50 * 1024 * 1024       # защита от zip-бомб в .docx
+TEXT_EXTS = {
+    ".txt", ".md", ".csv", ".tsv", ".json", ".xml", ".html", ".htm", ".yaml", ".yml",
+    ".ini", ".cfg", ".log", ".sql", ".py", ".js", ".ts", ".java", ".kt", ".go", ".rs",
+    ".c", ".cpp", ".h", ".cs", ".sh", ".ps1", ".bat",
+}
+DOC_DEFAULT_PROMPT = "Кратко перескажи содержание этого документа."
+LINK_DEFAULT_PROMPT = "Кратко перескажи, о чём эта страница."
+_URL_RE = re.compile(r"https?://[^\s<>\"']+")
 
 # --------------------
 # Helpers
@@ -182,23 +198,40 @@ async def _stream_reply(message, messages: list, prefix: str = "") -> str:
     await render(prefix + (answer or "(пустой ответ)"))
     return answer
 
-async def web_search_answer(query: str) -> str:
-    """Ответ с поиском в интернете через встроенный web_search tool OpenAI Responses API.
+async def _search_responses(instructions: str, user_input: str) -> str:
+    """Responses API со встроенным web_search tool OpenAI.
     Отдельная SEARCH_MODEL, а не current_model: не каждая модель поддерживает web_search."""
     resp = await client.responses.create(
         model=SEARCH_MODEL,
         tools=[{"type": "web_search"}],
-        instructions=(
-            f"Текущая дата: {date.today().isoformat()}. "
-            "Найди в интернете актуальную информацию и ответь на языке вопроса. "
-            "Предпочитай свежие и официальные/авторитетные источники, не выдумывай факты. "
-            "Формат выбери сам: прямой ответ, 3–6 пунктов или краткая выжимка. "
-            "В конце добавь раздел «Источники» с 2–4 самыми релевантными ссылками. "
-            "Пиши простым текстом без Markdown-разметки."
-        ),
-        input=query,
+        instructions=f"Текущая дата: {date.today().isoformat()}. " + instructions,
+        input=user_input,
     )
     return resp.output_text
+
+async def web_search_answer(query: str) -> str:
+    return await _search_responses(
+        "Найди в интернете актуальную информацию и ответь на языке вопроса. "
+        "Предпочитай свежие и официальные/авторитетные источники, не выдумывай факты. "
+        "Формат выбери сам: прямой ответ, 3–6 пунктов или краткая выжимка. "
+        "В конце добавь раздел «Источники» с 2–4 самыми релевантными ссылками. "
+        "Пиши простым текстом без Markdown-разметки.",
+        query,
+    )
+
+def _find_urls(text: str) -> list:
+    return [u.rstrip(".,;:!?)»") for u in _URL_RE.findall(text or "")]
+
+async def link_answer(question: str, urls: list) -> str:
+    """Пересказ/ответ по ссылкам. Страницу открывает сама модель через web_search —
+    бот ничего не скачивает с чужих URL (нет SSRF на внутреннюю сеть сервера)."""
+    links = "\n".join(urls)
+    return await _search_responses(
+        "Пользователь прислал ссылку(и). Открой их и ответь на вопрос по их содержанию "
+        "на языке вопроса. Если страницу открыть не удалось — честно скажи об этом, "
+        "не пересказывай по догадке из адреса. Пиши простым текстом без Markdown-разметки.",
+        f"Ссылки:\n{links}\n\nВопрос: {question or LINK_DEFAULT_PROMPT}",
+    )
 
 # --------------------
 # Handlers
@@ -208,7 +241,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     user_id = update.effective_user.id
     base = "Привет! Я Telegram-ассистент с поддержкой текста и голосовых сообщений.\n\n"
-    common_cmds = "Команды:\n/start — приветствие\n/help — помощь\n/web <текст> — поиск в интернете"
+    common_cmds = (
+        "Команды:\n/start — приветствие\n/help — помощь\n/web <текст> — поиск в интернете\n\n"
+        "Ещё умею: картинки, PDF/DOCX/текстовые файлы (подпись — вопрос к файлу), "
+        "ссылки (перескажу страницу) и голосовые."
+    )
     if is_admin(user_id):
         extra = "\n/model <name> — сменить модель\n/quota — показать остаток бюджета OpenAI API"
         text = base + common_cmds + extra
@@ -335,6 +372,37 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             logger.exception("handle_text reply-to-photo error")
             await message.reply_text(f"❌ Ошибка при обработке изображения: {format_exc(e)}")
+        return
+
+    # --- Reply на сообщение с документом → вопрос по документу ---
+    replied_doc = _extract_document(replied)
+    if replied_doc is not None:
+        await _answer_document(update, context, replied_doc, user_input or DOC_DEFAULT_PROMPT)
+        return
+
+    # --- Ссылки в сообщении (или в сообщении, на которое ответили) → пересказ/ответ по странице ---
+    urls = _find_urls(user_input)
+    question = _URL_RE.sub("", user_input).strip()
+    # Ссылки из reply берём только с чужих сообщений: у ответов бота есть «Источники»,
+    # и reply «подробнее» на них должен продолжать диалог, а не пересказывать источники.
+    replied_from_bot = bool(
+        replied is not None and replied.from_user
+        and (replied.from_user.username or "").lower() == BOT_USERNAME.lower()
+    )
+    if not urls and replied is not None and not replied_from_bot:
+        urls = _find_urls(replied.text or replied.caption or "")
+        question = user_input
+    if urls:
+        logger.info(f"[{user.id}] @{user.username or 'no_username'} - LINKS: {urls} Q: {question!r}")
+        try:
+            await _typing(update, context)
+            answer_text = await link_answer(question, urls)
+            logger.info(f"[BOT -> {user.id}] Ответ (LINK): {answer_text}")
+            await _send_long(message, answer_text)
+            _remember(chat, user_id, user_input, answer_text)
+        except Exception as e:
+            logger.exception("handle_text link error")
+            await message.reply_text(f"❌ Ошибка при обработке ссылки: {format_exc(e)}")
         return
 
     # --- Обычный GPT-ответ ---
@@ -486,6 +554,82 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.exception("handle_photo error")
         await message.reply_text(f"❌ Ошибка при обработке изображения: {format_exc(e)}")
 
+class UnsupportedDocument(Exception):
+    pass
+
+def _extract_document(msg):
+    """Документ (не картинка) у сообщения msg, иначе None."""
+    if msg is None or not getattr(msg, "document", None):
+        return None
+    if (msg.document.mime_type or "").startswith("image/"):
+        return None
+    return msg.document
+
+def _docx_text(data: bytes) -> str:
+    ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        if z.getinfo("word/document.xml").file_size > MAX_DOCX_XML:
+            raise UnsupportedDocument("документ слишком большой")
+        root = ET.fromstring(z.read("word/document.xml"))
+    return "\n".join("".join(t.text or "" for t in p.iter(ns + "t")) for p in root.iter(ns + "p"))
+
+def _document_part(filename: str, mime: str, data: bytes) -> dict:
+    """Байты файла → часть input для Responses API. PDF отдаём модели как есть
+    (она видит и текст, и картинки страниц), остальное — как извлечённый текст."""
+    ext = os.path.splitext(filename.lower())[1]
+    if ext == ".pdf" or mime == "application/pdf":
+        b64 = base64.b64encode(data).decode("ascii")
+        return {"type": "input_file", "filename": filename, "file_data": f"data:application/pdf;base64,{b64}"}
+    if ext == ".docx":
+        text = _docx_text(data)
+    elif ext in TEXT_EXTS or mime.startswith("text/"):
+        text = data.decode("utf-8", errors="replace")
+    else:
+        raise UnsupportedDocument("поддерживаются PDF, DOCX и текстовые файлы")
+    if len(text) > MAX_DOC_CHARS:
+        text = text[:MAX_DOC_CHARS] + "\n\n[…документ обрезан…]"
+    return {"type": "input_text", "text": f"Содержимое файла {filename}:\n\n{text}"}
+
+async def _ask_document(prompt_text: str, part: dict) -> str:
+    """Тот же VISION_MODEL, что и для картинок: PDF модель читает в т.ч. как изображения страниц."""
+    resp = await client.responses.create(
+        model=VISION_MODEL,
+        input=[{"role": "user", "content": [part, {"type": "input_text", "text": prompt_text}]}],
+    )
+    return resp.output_text
+
+async def _answer_document(update: Update, context, doc, prompt_text: str):
+    message = update.message
+    user = update.effective_user
+    filename = doc.file_name or "file"
+    logger.info(f"[{user.id}] @{user.username or 'no_username'} - DOCUMENT {filename!r}: {prompt_text!r}")
+
+    if doc.file_size and doc.file_size > TG_DOWNLOAD_LIMIT:
+        await message.reply_text("❌ Файл больше 20 МБ — Telegram не даёт ботам скачивать такие.")
+        return
+    try:
+        await _typing(update, context)
+        tg_file = await doc.get_file()
+        data = bytes(await tg_file.download_as_bytearray())
+        part = _document_part(filename, doc.mime_type or "", data)
+        answer_text = await _ask_document(prompt_text, part)
+
+        logger.info(f"[BOT -> {user.id}] Ответ (DOCUMENT): {answer_text}")
+        await _send_long(message, answer_text)
+        _remember(update.effective_chat, user.id, f"{prompt_text} [файл {filename}]", answer_text)
+
+    except UnsupportedDocument as e:
+        await message.reply_text(f"❌ Не могу прочитать {filename}: {e}.")
+    except Exception as e:
+        logger.exception("document error")
+        await message.reply_text(f"❌ Ошибка при обработке документа: {format_exc(e)}")
+
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_allowed(update):
+        return
+    caption = (update.message.caption or "").replace(f"@{BOT_USERNAME}", "").strip()
+    await _answer_document(update, context, update.message.document, caption or DOC_DEFAULT_PROMPT)
+
 async def handle_unsupported(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_allowed(update):
         return
@@ -529,7 +673,8 @@ def main():
     app.add_handler(MessageHandler(new_msg & filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_handler(MessageHandler(new_msg & filters.VOICE, handle_voice))
     app.add_handler(MessageHandler(new_msg & (filters.PHOTO | Document.IMAGE), handle_photo))
-    app.add_handler(MessageHandler(new_msg & ((Document.ALL & ~Document.IMAGE) | filters.VIDEO), handle_unsupported))
+    app.add_handler(MessageHandler(new_msg & Document.ALL & ~Document.IMAGE, handle_document))
+    app.add_handler(MessageHandler(new_msg & filters.VIDEO, handle_unsupported))
 
     app.add_error_handler(error_handler)
 

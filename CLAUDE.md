@@ -119,6 +119,31 @@ pydub, которая к тому же ломалась на Python без `audi
 "пришли фото", хотя фото уже было отправлено раньше в чат. Если снова трогать этот блок — не терять
 проверку `_extract_image_source(replied)`, иначе баг вернётся.
 
+## Документы (`handle_document`)
+
+`Document.ALL & ~Document.IMAGE` → `handle_document`; видео по-прежнему в `handle_unsupported`.
+Caption — вопрос к файлу (дефолт `DOC_DEFAULT_PROMPT`). Reply текстом на сообщение с документом
+тоже уходит в документ (`_extract_document(replied)` в `handle_text`, сразу после проверки картинки).
+
+- PDF отдаётся модели как есть: `input_file` с data-URL в Responses API (модель видит и текст, и
+  страницы как картинки). Поэтому модель — `VISION_MODEL`, не `current_model`.
+- DOCX — текст из `word/document.xml` через `zipfile` + `ElementTree` (без python-docx), с лимитом
+  размера распакованного XML (`MAX_DOCX_XML`, защита от zip-бомб).
+- Текстовые файлы (`TEXT_EXTS` или `text/*`) — decode utf-8. Текст обрезается до `MAX_DOC_CHARS`.
+- Остальное → `UnsupportedDocument` с понятным сообщением. Файлы > 20 МБ отсекаются до скачивания
+  (лимит Bot API).
+
+## Ссылки (`link_answer`)
+
+URL в тексте сообщения (или в сообщении, на которое ответили) → `link_answer`: Responses API с
+`web_search`, модель сама открывает страницу. **Бот сам ничего с чужих URL не скачивает** — это
+намеренно: иначе любой участник группы мог бы заставить сервер ходить на внутренние адреса (SSRF).
+Ссылки из reply берутся только если reply **не на сообщение бота**: у ответов веб-поиска есть
+«Источники», и reply «подробнее» на них должен продолжать обычный диалог.
+
+Порядок веток в `handle_text`: кнопки режима → веб-режим → reply на картинку → reply на документ →
+ссылки → обычный чат.
+
 ## Известные проблемы / долги
 
 - `quota()` дёргает `https://api.openai.com/dashboard/billing/credit_grants` — этот endpoint
