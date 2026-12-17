@@ -7,8 +7,12 @@ Telegram-бот на `python-telegram-bot` + OpenAI API. Личный ассис
 
 Весь бот — один файл: [gpt_bot.py](gpt_bot.py). Это единственный модуль, который реально
 запускается (`python gpt_bot.py`) и который импортируют тесты. В нём в одном месте лежат:
-конфиг/инициализация env, access control, хендлеры команд и сообщений, веб-поиск (Google CSE) и
-суммаризация результатов через ту же модель.
+конфиг/инициализация env, access control, хендлеры команд и сообщений, веб-поиск (OpenAI
+`web_search` tool), стриминг ответов.
+
+OpenAI-клиент — **`AsyncOpenAI`**, все вызовы модели через `await`. Не возвращать синхронный
+`OpenAI`/`requests` в хендлеры: синхронный вызов блокирует event loop, и бот перестаёт отвечать
+всем пользователям, пока модель думает.
 
 `logger.py` — отдельный модуль с настройкой `RotatingFileHandler` (`bot.log`, 5×5MB), реально
 используется (`from logger import setup_logger`).
@@ -22,14 +26,13 @@ Telegram-бот на `python-telegram-bot` + OpenAI API. Личный ассис
 ## Запуск
 
 ```
-pip install python-telegram-bot openai python-dotenv requests pydub
+pip install python-telegram-bot openai python-dotenv requests
 python gpt_bot.py
 ```
 
 Нет `requirements.txt` — зависимости ставятся вручную. Нужен `.env` в корне с минимум:
 `TELEGRAM_TOKEN`, `OPENAI_API_KEY`. Опционально: `OPENAI_MODEL` (default `gpt-3.5-turbo`),
-`DECISION_MODEL`, `VISION_MODEL` (default `gpt-4o-mini`), `GOOGLE_CSE_API_KEY`/`GOOGLE_API_KEY`,
-`GOOGLE_CSE_CX`/`GOOGLE_CSE_ID`.
+`VISION_MODEL` (default `gpt-4o-mini`), `SEARCH_MODEL` (default `gpt-4o-mini`).
 
 ## Тесты
 
@@ -37,10 +40,25 @@ python gpt_bot.py
 python -m pytest -q
 ```
 
-`handle_voice` делает `from pydub import AudioSegment` **лениво, внутри функции**, а не на
-верхнем уровне модуля — специально, чтобы импорт `gpt_bot.py` не падал на окружениях без
-`audioop` (убрали в новых версиях Python) и текстовые тесты не зависели от pydub/ffmpeg.
-Не поднимать этот импорт обратно наверх файла.
+## Голосовые (`handle_voice`)
+
+Голосовое скачивается в память и отдаётся в Whisper **как есть, в ogg** (`file=("voice.ogg", bytes)`) —
+Whisper понимает ogg/opus. pydub/ffmpeg больше не нужны (раньше была конвертация ogg→wav через
+pydub, которая к тому же ломалась на Python без `audioop`). Не возвращать конвертацию.
+
+## Ответы: стриминг и длина
+
+- `_stream_reply(message, messages, prefix="")` — ответ `current_model` со `stream=True`: первое
+  сообщение отправляется с первыми токенами, дальше дописывается `edit_text` не чаще раза в
+  `STREAM_EDIT_INTERVAL` (1.5 с — лимиты Telegram на правки, особенно в группах). Используется в
+  обычном чате и голосовых.
+- Лимит Telegram — 4096 символов. `_split_text` режет текст по переводу строки; для растущего
+  текста уже отрезанные куски не меняются, поэтому стриминг просто дописывает следующее сообщение.
+  Нестриминговые ответы (vision, веб-поиск) отправлять через `_send_long`, не голым `reply_text`.
+- История (`user_histories`, только админы в приватке) хранится **парами** user/assistant через
+  `_remember()`; `maxlen` должен быть чётным.
+- Хендлеры сообщений зарегистрированы с `filters.UpdateType.MESSAGE` — без `edited_message`
+  (у них `update.message is None`). `is_allowed` тоже возвращает `False` при `message is None`.
 
 ## Access control (`is_allowed`)
 
@@ -49,7 +67,7 @@ python -m pytest -q
   тексте есть упоминание `BOT_USERNAME`, либо сообщение — reply на сообщение бота.
 - Всё остальное — запрещено.
 
-Каждый хендлер, который что-то делает (`search_cmd`, `reset`, и т.д.), обязан сам вызвать
+Каждый хендлер, который что-то делает (`search_web`, `reset`, и т.д.), обязан сам вызвать
 `is_allowed(update)` в начале и выйти, если `False` — это не middleware, а ручная проверка в
 каждой функции. При добавлении нового хендлера не забыть эту проверку (в прошлом `search_cmd` и
 `reset` были без неё — дыра в правах, уже пофикшена).
@@ -59,13 +77,14 @@ python -m pytest -q
 
 ## Веб-поиск
 
-`google_search()` — Google Custom Search API с fallback-цепочкой по убыванию строгости:
-без ограничения языка + `dateRestrict` → без языка и без `dateRestrict`. Результаты фильтруются
-через `_is_bad_domain` (отсекает служебные google.com-домены). `summarize_search_results()`
-суммаризирует найденное текущей моделью (`current_model`), без прямого доступа модели в интернет.
+`web_search_answer()` — OpenAI Responses API со встроенным tool `{"type": "web_search"}`: модель
+сама ищет и отвечает со ссылками. Раньше был Google Custom Search API + суммаризация сниппетов —
+убран (Google закрывает Custom Search JSON API). Модель — **отдельная `SEARCH_MODEL`**, а не
+`current_model`, по той же причине, что `VISION_MODEL`: не каждая модель из `/model` поддерживает
+`web_search`.
 
 Режим переключается кнопками (`🌐 Веб-поиск` / `💬 Обычный чат`) только в приватных чатах, либо
-явной командой `/web <текст>` и `/search <текст>`.
+явной командой `/web <текст>` или `/search <текст>` (обе → `search_web`).
 
 ## Распознавание картинок (`handle_photo`)
 

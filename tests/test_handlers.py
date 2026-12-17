@@ -78,21 +78,36 @@ async def test_set_model_as_admin():
 
 @pytest.mark.asyncio
 async def test_search_command_ignores_unauthorized_user(monkeypatch):
-    from gpt_bot import search_cmd
+    from gpt_bot import search_web
     update = DummyUpdate(user_id=999999, chat_id=CHAT_ID)
     context = MagicMock()
     context.args = ["secret"]
     called = False
 
-    def fake_search(_query):
+    async def fake_search(_query):
         nonlocal called
         called = True
-        return []
+        return ""
 
-    monkeypatch.setattr("gpt_bot.google_search", fake_search)
-    await search_cmd(update, context)
+    monkeypatch.setattr("gpt_bot.web_search_answer", fake_search)
+    await search_web(update, context)
     assert not called
     assert update.message.replies == []
+
+@pytest.mark.asyncio
+async def test_search_command_admin_gets_answer(monkeypatch):
+    from gpt_bot import search_web
+    update = DummyUpdate(user_id=list(ADMINS)[0], chat_id=123)
+    context = MagicMock()
+    context.args = ["погода", "в", "Мюнхене"]
+
+    async def fake_search(query):
+        assert query == "погода в Мюнхене"
+        return "Солнечно"
+
+    monkeypatch.setattr("gpt_bot.web_search_answer", fake_search)
+    await search_web(update, context)
+    assert update.message.replies == ["Солнечно"]
 
 @pytest.mark.asyncio
 async def test_reset_ignores_unauthorized_user():
