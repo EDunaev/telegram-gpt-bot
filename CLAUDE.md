@@ -31,8 +31,9 @@ python gpt_bot.py
 ```
 
 Нет `requirements.txt` — зависимости ставятся вручную. Нужен `.env` в корне с минимум:
-`TELEGRAM_TOKEN`, `OPENAI_API_KEY`. Опционально: `OPENAI_MODEL` (default `gpt-3.5-turbo`),
-`VISION_MODEL` (default `gpt-4o-mini`), `SEARCH_MODEL` (default `gpt-4o-mini`).
+`TELEGRAM_TOKEN`, `OPENAI_API_KEY`. Опционально: `OPENAI_MODEL`, `VISION_MODEL`, `SEARCH_MODEL` (все default
+`gpt-6.1-terra`), `TRANSCRIBE_MODEL` (default `gpt-transcribe`; `whisper-1` deprecated, отключение
+26.02.2027). `gpt-3.5-turbo` отключён OpenAI 23.10.2026, `gpt-4o-mini`/`gpt-4.1-mini` — 14.01.2027.
 
 ## Тесты
 
@@ -42,8 +43,8 @@ python -m pytest -q
 
 ## Голосовые (`handle_voice`)
 
-Голосовое скачивается в память и отдаётся в Whisper **как есть, в ogg** (`file=("voice.ogg", bytes)`) —
-Whisper понимает ogg/opus. pydub/ffmpeg больше не нужны (раньше была конвертация ogg→wav через
+Голосовое скачивается в память и отдаётся в `TRANSCRIBE_MODEL` **как есть, в ogg** (`file=("voice.ogg", bytes)`) —
+API транскрибации понимает ogg/opus. pydub/ffmpeg больше не нужны (раньше была конвертация ogg→wav через
 pydub, которая к тому же ломалась на Python без `audioop`). Не возвращать конвертацию.
 
 ## Ответы: стриминг и длина
@@ -95,10 +96,10 @@ pydub, которая к тому же ломалась на Python без `audi
 `image_url` с data-URL (`data:image/jpeg;base64,...`), caption пользователя — как текст вопроса
 (дефолт: "Что на этой картинке?").
 
-Используется **отдельная константа `VISION_MODEL`** (env, default `gpt-4o-mini`), а не
+Используется **отдельная константа `VISION_MODEL`** (env, default `gpt-6.1-terra`), а не
 `current_model` — потому что `current_model` меняется командой `/model` на произвольную модель,
 и не каждая такая модель поддерживает vision. Если бы `handle_photo` брал `current_model`, фича
-могла бы сломаться после `/model gpt-3.5-turbo`. Не заменять `VISION_MODEL` на `current_model`
+могла бы сломаться после `/model <модель без vision>`. Не заменять `VISION_MODEL` на `current_model`
 в `handle_photo`.
 
 Общая vision-логика вынесена в хелперы `_extract_image_source(msg)` (фото или картинка-документ

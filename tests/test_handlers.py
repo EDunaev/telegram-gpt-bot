@@ -70,11 +70,11 @@ async def test_help_command_admin():
 
 @pytest.mark.asyncio
 async def test_set_model_as_admin():
-    update = DummyUpdate(user_id=list(ADMINS)[0], chat_id=CHAT_ID, text="/model gpt-3.5-turbo")
+    update = DummyUpdate(user_id=list(ADMINS)[0], chat_id=CHAT_ID, text="/model gpt-6-luna")
     context = MagicMock()
-    context.args = ["gpt-3.5-turbo"]
+    context.args = ["gpt-6-luna"]
     await set_model(update, context)
-    assert "gpt-3.5-turbo" in update.message.replies[0]
+    assert "gpt-6-luna" in update.message.replies[0]
 
 @pytest.mark.asyncio
 async def test_search_command_ignores_unauthorized_user(monkeypatch):

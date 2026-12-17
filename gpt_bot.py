@@ -26,6 +26,7 @@ OPENAI_API_KEY = None
 DEFAULT_MODEL = None
 VISION_MODEL = None
 SEARCH_MODEL = None
+TRANSCRIBE_MODEL = None
 client = None
 current_model = None
 # история хранится парами user/assistant → maxlen чётный (5 обменов)
@@ -51,14 +52,15 @@ STREAM_EDIT_INTERVAL = 1.5  # сек между правками сообщен�
 # Helpers
 # --------------------
 def init_env():
-    global TELEGRAM_TOKEN, OPENAI_API_KEY, DEFAULT_MODEL, VISION_MODEL, SEARCH_MODEL, client, current_model
+    global TELEGRAM_TOKEN, OPENAI_API_KEY, DEFAULT_MODEL, VISION_MODEL, SEARCH_MODEL, TRANSCRIBE_MODEL, client, current_model
 
     load_dotenv()
     TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
     OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-    DEFAULT_MODEL = os.getenv("OPENAI_MODEL", "gpt-3.5-turbo")
-    VISION_MODEL = os.getenv("VISION_MODEL", "gpt-4o-mini")
-    SEARCH_MODEL = os.getenv("SEARCH_MODEL", "gpt-4o-mini")
+    DEFAULT_MODEL = os.getenv("OPENAI_MODEL", "gpt-6.1-terra")
+    VISION_MODEL = os.getenv("VISION_MODEL", "gpt-6.1-terra")
+    SEARCH_MODEL = os.getenv("SEARCH_MODEL", "gpt-6.1-terra")
+    TRANSCRIBE_MODEL = os.getenv("TRANSCRIBE_MODEL", "gpt-transcribe")
 
     if not TELEGRAM_TOKEN or not OPENAI_API_KEY:
         raise RuntimeError("TELEGRAM_TOKEN или OPENAI_API_KEY не заданы в .env")
@@ -238,7 +240,7 @@ async def set_model(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         await update.message.reply_text(
             f"Текущая модель: {current_model}\n"
-            "Использование: /model gpt-4o или /model gpt-3.5-turbo"
+            "Использование: /model gpt-6.3-astra или /model gpt-6-luna"
         )
         return
     new_model = context.args[0].strip()
@@ -406,14 +408,14 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         await _typing(update, context)
 
-        # 1. Скачиваем голосовое в память. Whisper сам понимает ogg/opus —
+        # 1. Скачиваем голосовое в память. API транскрибации сам понимает ogg/opus —
         #    конвертация через pydub/ffmpeg не нужна.
         voice_file = await message.voice.get_file()
         ogg_bytes = bytes(await voice_file.download_as_bytearray())
 
-        # 2. Распознаём речь (Whisper)
+        # 2. Распознаём речь
         transcript = await client.audio.transcriptions.create(
-            model="whisper-1",
+            model=TRANSCRIBE_MODEL,
             file=("voice.ogg", ogg_bytes),
         )
         text = transcript.text.strip()
